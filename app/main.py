@@ -1,3 +1,6 @@
+"""Điểm vào chính của FastAPI: cấu hình router, xác thực JWT và xử lý lỗi tập trung."""
+
+import logging
 from contextlib import asynccontextmanager
 from datetime import date
 from typing import Annotated
@@ -19,11 +22,13 @@ from app.database import Base, SessionLocal, engine, get_db
 from app.models import Budget, Category, Transaction, User, Wallet
 from app.schemas import (
     BudgetCreate,
+    BudgetOut,
     BudgetStatusItem,
     CategoryCreate,
     CategoryOut,
     ErrorResponse,
     LoginRequest,
+    MonthlySummaryOut,
     PageTransactions,
     TokenOut,
     TransactionCreate,
@@ -34,11 +39,21 @@ from app.schemas import (
     WalletCreate,
     WalletOut,
 )
-from app.security import create_access_token, decode_access_token, hash_password, verify_password
+from app.security import (
+    MIN_SECRET_KEY_LENGTH,
+    create_access_token,
+    decode_access_token,
+    hash_password,
+    verify_password,
+)
 
+logger = logging.getLogger(__name__)
+
+# auto_error=False để tự trả mã 401 theo định dạng ErrorResponse thay vì mặc định của Starlette.
 bearer_scheme = HTTPBearer(auto_error=False)
 db_dependency = Annotated[Session, Depends(get_db)]
 
+# Danh mục hệ thống mặc định (user_id=None) được tạo một lần khi khởi động ứng dụng.
 DEFAULT_CATEGORIES = (
     ("Ăn uống", "expense", "utensils", "#F97316"),
     ("Di chuyển", "expense", "car", "#3B82F6"),
@@ -56,6 +71,13 @@ DEFAULT_CATEGORIES = (
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    """Khởi tạo bảng DB và nạp danh mục mặc định khi server bắt đầu chạy."""
+    if len(settings.secret_key) < MIN_SECRET_KEY_LENGTH:
+        logger.warning(
+            "SECRET_KEY is missing or shorter than %d characters. "
+            "Configure SECRET_KEY in .env before calling auth endpoints.",
+            MIN_SECRET_KEY_LENGTH,
+        )
     Base.metadata.create_all(bind=engine)
     with SessionLocal() as session:
         for name, category_type, icon, color in DEFAULT_CATEGORIES:
@@ -91,6 +113,7 @@ app = FastAPI(
 
 @app.exception_handler(StarletteHTTPException)
 async def http_error_handler(_request: Request, exc: StarletteHTTPException):
+    """Chuẩn hóa toàn bộ HTTPException về cấu trúc {'detail': ..., 'code': ...}."""
     code_by_status = {
         400: "BAD_REQUEST",
         401: "UNAUTHORIZED",
@@ -111,6 +134,7 @@ async def http_error_handler(_request: Request, exc: StarletteHTTPException):
 
 @app.exception_handler(RequestValidationError)
 async def validation_error_handler(_request: Request, exc: RequestValidationError):
+    """Chuẩn hóa lỗi validate của Pydantic/FastAPI về mã VALIDATION_ERROR (422)."""
     return JSONResponse(
         status_code=422,
         content={"detail": jsonable_encoder(exc.errors()), "code": "VALIDATION_ERROR"},
@@ -121,6 +145,7 @@ def get_current_user(
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)],
     db: db_dependency,
 ) -> User:
+    """Xác thực Bearer JWT token và trả về người dùng đang đăng nhập."""
     if credentials is None or credentials.scheme.lower() != "bearer":
         raise HTTPException(status_code=401, detail="A valid bearer token is required")
     try:
@@ -137,6 +162,7 @@ current_user_dependency = Annotated[User, Depends(get_current_user)]
 
 
 def _visible_category(db: Session, category_id: int, user_id: int) -> Category:
+    """Lấy danh mục thuộc hệ thống hoặc của user; trả 404 để tránh lộ ID người khác."""
     category = db.scalar(
         select(Category).where(
             Category.id == category_id,
@@ -149,13 +175,36 @@ def _visible_category(db: Session, category_id: int, user_id: int) -> Category:
 
 
 def _owned_wallet(db: Session, wallet_id: int, user_id: int) -> Wallet:
+    """Lấy ví thuộc sở hữu của user hiện tại; trả 404 nếu không tồn tại hoặc của người khác."""
     wallet = db.scalar(select(Wallet).where(Wallet.id == wallet_id, Wallet.user_id == user_id))
     if wallet is None:
         raise HTTPException(status_code=404, detail="Wallet not found")
     return wallet
 
 
+def _owned_transaction(db: Session, transaction_id: int, user_id: int) -> Transaction:
+    """Lấy giao dịch thuộc sở hữu của user hiện tại; trả 404 nếu không tìm thấy."""
+    transaction = db.scalar(
+        select(Transaction).where(
+            Transaction.id == transaction_id,
+            Transaction.user_id == user_id,
+        )
+    )
+    if transaction is None:
+        raise HTTPException(status_code=404, detail="Transaction not found")
+    return transaction
+
+
+def _month_date_range(month: str) -> tuple[date, date]:
+    """Đổi chuỗi 'YYYY-MM' thành khoảng nửa mở [ngày đầu tháng, ngày đầu tháng sau)."""
+    year, month_number = (int(part) for part in month.split("-"))
+    month_start = date(year, month_number, 1)
+    month_end = date(year + (month_number == 12), month_number % 12 + 1, 1)
+    return month_start, month_end
+
+
 def _wallet_output(db: Session, wallet: Wallet) -> dict[str, int | str]:
+    """Tính động số dư ví: initial_balance + tổng thu - tổng chi."""
     income = db.scalar(
         select(func.coalesce(func.sum(Transaction.amount), 0)).where(
             Transaction.wallet_id == wallet.id,
@@ -176,8 +225,19 @@ def _wallet_output(db: Session, wallet: Wallet) -> dict[str, int | str]:
     }
 
 
+@app.get("/", tags=["Health"])
+def root() -> dict[str, str]:
+    """Thông tin nhanh tại root URL kèm đường dẫn tài liệu Swagger UI."""
+    return {
+        "message": f"{settings.app_name} is running",
+        "docs": "/docs",
+        "health": "/health",
+    }
+
+
 @app.get("/health", tags=["Health"])
 def health_check() -> dict[str, str]:
+    """Kiểm tra trạng thái hoạt động của dịch vụ."""
     return {"status": "ok"}
 
 
@@ -188,6 +248,7 @@ def health_check() -> dict[str, str]:
     tags=["Auth"],
 )
 def register(payload: UserCreate, db: db_dependency):
+    """Đăng ký tài khoản mới với email duy nhất và mật khẩu băm bcrypt."""
     email = payload.email.lower()
     full_name = payload.full_name.strip()
     if not full_name:
@@ -199,6 +260,7 @@ def register(payload: UserCreate, db: db_dependency):
     try:
         db.commit()
     except IntegrityError:
+        # Phòng trường hợp 2 request đăng ký cùng lúc (race condition).
         db.rollback()
         raise HTTPException(status_code=409, detail="Email is already registered") from None
     db.refresh(user)
@@ -207,6 +269,7 @@ def register(payload: UserCreate, db: db_dependency):
 
 @app.post("/api/v1/auth/login", response_model=TokenOut, tags=["Auth"])
 def login(payload: LoginRequest, db: db_dependency):
+    """Xác thực email/mật khẩu và cấp phát JWT access token."""
     user = db.scalar(select(User).where(User.email == payload.email.lower()))
     if user is None or not verify_password(payload.password, user.password_hash):
         raise HTTPException(status_code=401, detail="Email or password is incorrect")
@@ -215,11 +278,13 @@ def login(payload: LoginRequest, db: db_dependency):
 
 @app.get("/api/v1/auth/me", response_model=UserOut, tags=["Auth"])
 def read_me(current_user: current_user_dependency):
+    """Lấy thông tin hồ sơ của người dùng hiện tại."""
     return current_user
 
 
 @app.get("/api/v1/wallets", response_model=list[WalletOut], tags=["Wallets"])
 def list_wallets(db: db_dependency, current_user: current_user_dependency):
+    """Liệt kê tất cả ví của người dùng kèm số dư hiện tại."""
     wallets = db.scalars(
         select(Wallet).where(Wallet.user_id == current_user.id).order_by(Wallet.id)
     ).all()
@@ -228,6 +293,7 @@ def list_wallets(db: db_dependency, current_user: current_user_dependency):
 
 @app.post("/api/v1/wallets", response_model=WalletOut, status_code=201, tags=["Wallets"])
 def create_wallet(payload: WalletCreate, db: db_dependency, current_user: current_user_dependency):
+    """Tạo ví mới cho người dùng hiện tại."""
     name = payload.name.strip()
     if not name:
         raise HTTPException(status_code=422, detail="Wallet name cannot be blank")
@@ -250,6 +316,7 @@ def list_categories(
     current_user: current_user_dependency,
     category_type: str | None = Query(default=None, alias="type", pattern="^(income|expense)$"),
 ):
+    """Lấy danh sách danh mục hệ thống và danh mục riêng của người dùng."""
     query = select(Category).where(
         (Category.user_id == current_user.id) | Category.user_id.is_(None)
     )
@@ -273,6 +340,7 @@ def list_categories(
 def create_category(
     payload: CategoryCreate, db: db_dependency, current_user: current_user_dependency
 ):
+    """Tạo danh mục thu hoặc chi tùy chỉnh cho người dùng."""
     name = payload.name.strip()
     if not name:
         raise HTTPException(status_code=422, detail="Category name cannot be blank")
@@ -312,6 +380,7 @@ def list_transactions(
     date_from: date | None = None,
     date_to: date | None = None,
 ):
+    """Lọc và phân trang danh sách giao dịch của người dùng theo nhiều tiêu chí."""
     if date_from and date_to and date_from > date_to:
         raise HTTPException(status_code=422, detail="date_from must be on or before date_to")
     query = select(Transaction).where(Transaction.user_id == current_user.id)
@@ -340,6 +409,7 @@ def list_transactions(
 def create_transaction(
     payload: TransactionCreate, db: db_dependency, current_user: current_user_dependency
 ):
+    """Tạo giao dịch mới sau khi kiểm tra quyền sở hữu ví và khớp loại danh mục."""
     _owned_wallet(db, payload.wallet_id, current_user.id)
     category = _visible_category(db, payload.category_id, current_user.id)
     if category.type != payload.type:
@@ -355,15 +425,8 @@ def create_transaction(
     "/api/v1/transactions/{transaction_id}", response_model=TransactionOut, tags=["Transactions"]
 )
 def get_transaction(transaction_id: int, db: db_dependency, current_user: current_user_dependency):
-    transaction = db.scalar(
-        select(Transaction).where(
-            Transaction.id == transaction_id,
-            Transaction.user_id == current_user.id,
-        )
-    )
-    if transaction is None:
-        raise HTTPException(status_code=404, detail="Transaction not found")
-    return transaction
+    """Xem chi tiết một giao dịch thuộc sở hữu của người dùng."""
+    return _owned_transaction(db, transaction_id, current_user.id)
 
 
 @app.patch(
@@ -375,17 +438,12 @@ def update_transaction(
     db: db_dependency,
     current_user: current_user_dependency,
 ):
-    transaction = db.scalar(
-        select(Transaction).where(
-            Transaction.id == transaction_id,
-            Transaction.user_id == current_user.id,
-        )
-    )
-    if transaction is None:
-        raise HTTPException(status_code=404, detail="Transaction not found")
+    """Cập nhật từng phần giao dịch và đảm bảo tính nhất quán ví/danh mục."""
+    transaction = _owned_transaction(db, transaction_id, current_user.id)
+    # exclude_unset=True giúp phân biệt trường không gửi lên với trường gửi rõ giá trị null.
     changes = payload.model_dump(exclude_unset=True)
-    nullable_fields = {"wallet_id", "category_id", "type", "amount", "transaction_date"}
-    if any(field in changes and changes[field] is None for field in nullable_fields):
+    required_fields = {"wallet_id", "category_id", "type", "amount", "transaction_date"}
+    if any(field in changes and changes[field] is None for field in required_fields):
         raise HTTPException(status_code=422, detail="Required transaction fields cannot be null")
     next_wallet_id = changes.get("wallet_id", transaction.wallet_id)
     next_category_id = changes.get("category_id", transaction.category_id)
@@ -405,14 +463,8 @@ def update_transaction(
 def delete_transaction(
     transaction_id: int, db: db_dependency, current_user: current_user_dependency
 ):
-    transaction = db.scalar(
-        select(Transaction).where(
-            Transaction.id == transaction_id,
-            Transaction.user_id == current_user.id,
-        )
-    )
-    if transaction is None:
-        raise HTTPException(status_code=404, detail="Transaction not found")
+    """Xóa một giao dịch thuộc sở hữu của người dùng."""
+    transaction = _owned_transaction(db, transaction_id, current_user.id)
     db.delete(transaction)
     db.commit()
     return Response(status_code=204)
@@ -424,9 +476,8 @@ def list_budget_status(
     current_user: current_user_dependency,
     month: str = Query(pattern=r"^\d{4}-(0[1-9]|1[0-2])$"),
 ):
-    year, month_number = (int(part) for part in month.split("-"))
-    month_start = date(year, month_number, 1)
-    month_end = date(year + (month_number == 12), month_number % 12 + 1, 1)
+    """Theo dõi tiến độ chi tiêu so với hạn mức ngân sách của từng danh mục trong tháng."""
+    month_start, month_end = _month_date_range(month)
     budgets = db.execute(
         select(Budget, Category.name)
         .join(Category, Category.id == Budget.category_id)
@@ -459,8 +510,9 @@ def list_budget_status(
     return results
 
 
-@app.post("/api/v1/budgets", status_code=201, tags=["Budgets"])
+@app.post("/api/v1/budgets", response_model=BudgetOut, status_code=201, tags=["Budgets"])
 def create_budget(payload: BudgetCreate, db: db_dependency, current_user: current_user_dependency):
+    """Đặt hạn mức ngân sách tháng cho một danh mục chi tiêu (expense)."""
     category = _visible_category(db, payload.category_id, current_user.id)
     if category.type != "expense":
         raise HTTPException(status_code=422, detail="Budgets can only use expense categories")
@@ -482,15 +534,14 @@ def create_budget(payload: BudgetCreate, db: db_dependency, current_user: curren
     }
 
 
-@app.get("/api/v1/reports/summary", tags=["Reports"])
+@app.get("/api/v1/reports/summary", response_model=MonthlySummaryOut, tags=["Reports"])
 def monthly_summary(
     db: db_dependency,
     current_user: current_user_dependency,
     month: str = Query(pattern=r"^\d{4}-(0[1-9]|1[0-2])$"),
 ):
-    year, month_number = (int(part) for part in month.split("-"))
-    month_start = date(year, month_number, 1)
-    month_end = date(year + (month_number == 12), month_number % 12 + 1, 1)
+    """Tổng hợp tổng thu, tổng chi và số dư ròng (thu - chi) trong một tháng."""
+    month_start, month_end = _month_date_range(month)
     totals = db.execute(
         select(
             func.coalesce(

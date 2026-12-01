@@ -1,9 +1,25 @@
+"""Bộ kiểm thử tích hợp cho xác thực, ví, danh mục, giao dịch, ngân sách và báo cáo."""
+
+import pytest
 from fastapi.testclient import TestClient
 
+from app import security
 from tests.conftest import register_user
 
 
+def test_root_and_health_endpoints(client: TestClient):
+    """Kiểm tra root URL và endpoint /health hoạt động bình thường."""
+    root_response = client.get("/")
+    health_response = client.get("/health")
+
+    assert root_response.status_code == 200
+    assert root_response.json()["docs"] == "/docs"
+    assert health_response.status_code == 200
+    assert health_response.json() == {"status": "ok"}
+
+
 def test_register_login_and_get_current_user(client: TestClient):
+    """Kiểm tra luồng đăng ký, đăng nhập lấy JWT và xem hồ sơ /auth/me."""
     headers = register_user(client, "alice@example.com")
 
     response = client.get("/api/v1/auth/me", headers=headers)
@@ -14,6 +30,7 @@ def test_register_login_and_get_current_user(client: TestClient):
 
 
 def test_transaction_filters_update_wallet_and_monthly_summary(client: TestClient):
+    """Kiểm tra tạo giao dịch tự cập nhật số dư ví, lọc giao dịch và báo cáo tháng."""
     headers = register_user(client, "alice@example.com")
     wallet = client.post(
         "/api/v1/wallets",
@@ -51,6 +68,7 @@ def test_transaction_filters_update_wallet_and_monthly_summary(client: TestClien
 
 
 def test_users_cannot_read_or_use_another_users_resources(client: TestClient):
+    """Kiểm tra cô lập dữ liệu: dùng ví của user khác phải trả 404 NOT_FOUND."""
     alice = register_user(client, "alice@example.com")
     bob = register_user(client, "bob@example.com")
     wallet = client.post("/api/v1/wallets", headers=alice, json={"name": "Private"}).json()
@@ -77,6 +95,7 @@ def test_users_cannot_read_or_use_another_users_resources(client: TestClient):
 
 
 def test_expense_requires_expense_category_and_integer_money(client: TestClient):
+    """Kiểm tra từ chối số tiền dạng float và từ chối dùng sai loại danh mục."""
     headers = register_user(client, "alice@example.com")
     wallet = client.post("/api/v1/wallets", headers=headers, json={"name": "Cash"}).json()
     income_category = next(
@@ -99,6 +118,7 @@ def test_expense_requires_expense_category_and_integer_money(client: TestClient)
 
 
 def test_monthly_budget_status_and_duplicate_protection(client: TestClient):
+    """Kiểm tra tính toán vượt ngân sách và chặn tạo trùng ngân sách cùng tháng."""
     headers = register_user(client, "alice@example.com")
     wallet = client.post("/api/v1/wallets", headers=headers, json={"name": "Cash"}).json()
     category = next(
@@ -129,6 +149,7 @@ def test_monthly_budget_status_and_duplicate_protection(client: TestClient):
 
 
 def test_transaction_patch_rejects_null_required_fields(client: TestClient):
+    """Kiểm tra PATCH không cho phép gán null vào các trường bắt buộc của giao dịch."""
     headers = register_user(client, "alice@example.com")
     wallet = client.post("/api/v1/wallets", headers=headers, json={"name": "Cash"}).json()
     category = next(
@@ -156,3 +177,14 @@ def test_transaction_patch_rejects_null_required_fields(client: TestClient):
 
     assert response.status_code == 422
     assert response.json()["code"] == "VALIDATION_ERROR"
+
+
+def test_jwt_helpers_reject_short_secret_key(monkeypatch: pytest.MonkeyPatch):
+    """Kiểm tra cả tạo và giải mã JWT đều từ chối SECRET_KEY ngắn hơn 32 ký tự."""
+    monkeypatch.setattr(security.settings, "secret_key", "short-key-under-32-chars")
+
+    with pytest.raises(RuntimeError, match="32 characters"):
+        security.create_access_token(1)
+
+    with pytest.raises(RuntimeError, match="32 characters"):
+        security.decode_access_token("dummy.token.value")
